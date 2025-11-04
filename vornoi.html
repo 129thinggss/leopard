@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <title>가성비 호피 제너레이터 (Donut Texture)</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #f1ede5;
+        text-align: center;
+        padding: 20px;
+      }
+      #controls {
+        margin-bottom: 1rem;
+        display: flex;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+        justify-content: center;
+        align-items: center;
+      }
+      label { font-size: 0.75rem; }
+      input[type="range"] { width: 140px; }
+      svg {
+        background: #fff;
+        border: 1px solid #ddd;
+        display: block;
+        margin: 0 auto;
+        box-shadow: 0 2px 8px rgba(0,0,0,.08);
+      }
+      button { cursor: pointer; }
+    </style>
+  </head>
+  <body>
+    <h1>🐆 가성비 호피 제너레이터 (Per-Cell Donut Texture)</h1>
+
+    <div id="controls">
+      <label>셀 개수
+        <input id="count" type="range" min="5" max="140" value="70" />
+      </label>
+      <label>모서리 둥글기
+        <input id="round" type="range" min="0" max="40" value="16" />
+      </label>
+      <label>도넛 두께
+        <input id="donut" type="range" min="1" max="10" value="5" />
+      </label>
+      <label>
+        <input id="invert" type="checkbox" /> 색 반전
+      </label>
+      <button id="randomize">랜덤</button>
+      <button id="download">SVG 다운로드</button>
+    </div>
+
+    <svg id="canvas" width="600" height="600"></svg>
+
+    <script>
+      const svg = document.getElementById("canvas");
+      const countInput = document.getElementById("count");
+      const roundInput = document.getElementById("round");
+      const donutInput = document.getElementById("donut");
+      const invertInput = document.getElementById("invert");
+      const randomBtn = document.getElementById("randomize");
+      const downloadBtn = document.getElementById("download");
+
+      const W = 600, H = 600;
+      let seed = Math.random();
+
+      function rnd() {
+        seed = (seed * 9301 + 49297) % 233280;
+        return seed / 233280;
+      }
+
+      // 교점
+      function lineIntersect(p1, p2, a, b, c) {
+        const x1 = p1[0], y1 = p1[1];
+        const x2 = p2[0], y2 = p2[1];
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const denom = a * dx + b * dy;
+        if (Math.abs(denom) < 1e-6) return null;
+        const t = -(a * x1 + b * y1 + c) / denom;
+        return [x1 + t * dx, y1 + t * dy];
+      }
+
+      // 다각형 클리핑
+      function clipPolygon(poly, a, b, c) {
+        const out = [];
+        for (let i = 0; i < poly.length; i++) {
+          const p1 = poly[i];
+          const p2 = poly[(i + 1) % poly.length];
+          const d1 = a * p1[0] + b * p1[1] + c;
+          const d2 = a * p2[0] + b * p2[1] + c;
+          const in1 = d1 >= 0, in2 = d2 >= 0;
+          if (in1 && in2) {
+            out.push(p2);
+          } else if (in1 && !in2) {
+            const inter = lineIntersect(p1, p2, a, b, c);
+            if (inter) out.push(inter);
+          } else if (!in1 && in2) {
+            const inter = lineIntersect(p1, p2, a, b, c);
+            if (inter) out.push(inter);
+            out.push(p2);
+          }
+        }
+        return out;
+      }
+
+      // 둥근 path 만들기
+      function makeRoundedPath(points, r) {
+        if (!points || points.length === 0) return "";
+        const len = points.length;
+        let d = "";
+        for (let i = 0; i < len; i++) {
+          const p0 = points[(i - 1 + len) % len];
+          const p1 = points[i];
+          const p2 = points[(i + 1) % len];
+
+          const v1x = p1[0] - p0[0];
+          const v1y = p1[1] - p0[1];
+          const v2x = p2[0] - p1[0];
+          const v2y = p2[1] - p1[1];
+
+          const len1 = Math.hypot(v1x, v1y);
+          const len2 = Math.hypot(v2x, v2y);
+          const r1 = Math.min(r, len1 / 2);
+          const r2 = Math.min(r, len2 / 2);
+
+          const p1a = [p1[0] - (v1x / len1) * r1, p1[1] - (v1y / len1) * r1];
+          const p1b = [p1[0] + (v2x / len2) * r2, p1[1] + (v2y / len2) * r2];
+
+          if (i === 0) {
+            d += `M ${p1a[0].toFixed(2)} ${p1a[1].toFixed(2)} `;
+          } else {
+            d += `L ${p1a[0].toFixed(2)} ${p1a[1].toFixed(2)} `;
+          }
+          d += `Q ${p1[0].toFixed(2)} ${p1[1].toFixed(2)} ${p1b[0].toFixed(2)} ${p1b[1].toFixed(2)} `;
+        }
+        d += "Z";
+        return d;
+      }
+
+      // 중심
+      function centroid(poly) {
+        let x = 0, y = 0;
+        for (let i = 0; i < poly.length; i++) {
+          x += poly[i][0];
+          y += poly[i][1];
+        }
+        return [x / poly.length, y / poly.length];
+      }
+
+      // 안쪽으로 줄이기 + 울퉁불퉁
+      function insetPolygonJitter(poly, baseT, jitter) {
+        const c = centroid(poly);
+        return poly.map(p => {
+          const j = (rnd() * 2 - 1) * jitter;
+          const t = baseT + j;
+          return [
+            c[0] + (p[0] - c[0]) * (1 - t),
+            c[1] + (p[1] - c[1]) * (1 - t)
+          ];
+        });
+      }
+
+      // 공용 defs
+      function ensureDefs() {
+        let defs = svg.querySelector("defs");
+        if (!defs) {
+          defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
+          svg.appendChild(defs);
+        }
+        return defs;
+      }
+
+      function drawVoronoi() {
+        const n = parseInt(countInput.value);
+        const roundness = parseInt(roundInput.value);
+        const donutThickness = parseFloat(donutInput.value);
+        const invert = invertInput.checked;
+
+        svg.innerHTML = "";
+        svg.style.background = invert ? "#000" : "#fff";
+        const defs = ensureDefs();
+
+        // 점들 생성
+        const pts = [];
+        for (let i = 0; i < n; i++) pts.push([rnd() * W, rnd() * H]);
+
+        for (let i = 0; i < n; i++) {
+          let cell = [[0,0],[W,0],[W,H],[0,H]];
+          const pi = pts[i];
+
+          // 보로노이 셀 클리핑
+          for (let j = 0; j < n; j++) {
+            if (i === j) continue;
+            const pj = pts[j];
+            const mx = (pi[0] + pj[0]) / 2;
+            const my = (pi[1] + pj[1]) / 2;
+            const vx = pj[0] - pi[0];
+            const vy = pj[1] - pi[1];
+            let a = vx, b = vy, c = -(a * mx + b * my);
+            if (a * pi[0] + b * pi[1] + c < 0) { a = -a; b = -b; c = -c; }
+            cell = clipPolygon(cell, a, b, c);
+            if (!cell.length) break;
+          }
+          if (!cell.length) continue;
+
+          // 1) 바깥 윤곽은 얇게
+          const dOuter = makeRoundedPath(cell, roundness);
+          const outerPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+          outerPath.setAttribute("d", dOuter);
+          outerPath.setAttribute("fill", "none");
+          outerPath.setAttribute("stroke", invert ? "#fff" : "#000");
+          outerPath.setAttribute("stroke-width", 1);
+          outerPath.setAttribute("opacity", 0.55);
+          svg.appendChild(outerPath);
+
+          // 2) 도넛의 바깥쪽 모양 (셀보다 좀 안쪽)
+          const outerInsetPoly = insetPolygonJitter(cell, 0.22, 0.01);
+          const dDonutOuter = makeRoundedPath(outerInsetPoly, roundness * 0.5);
+
+          // 3) 도넛의 안쪽 구멍 모양 (더 안쪽)
+          const innerInsetPoly = insetPolygonJitter(cell, 0.35, 0.012);
+          const dDonutInner = makeRoundedPath(innerInsetPoly, roundness * 0.35);
+
+          // 4) 이 셀만 쓰는 텍스처 패턴 생성
+          const patId = `tex-${i}`;
+          const pat = document.createElementNS("http://www.w3.org/2000/svg", "pattern");
+          pat.id = patId;
+          pat.setAttribute("patternUnits", "userSpaceOnUse");
+          pat.setAttribute("width", W);
+          pat.setAttribute("height", H);
+
+          const img = document.createElementNS("http://www.w3.org/2000/svg", "image");
+          img.setAttributeNS("http://www.w3.org/1999/xlink", "href", "texture.png");
+          img.setAttribute("x", 0);
+          img.setAttribute("y", 0);
+          img.setAttribute("width", W);
+          img.setAttribute("height", H);
+
+          // 랜덤 변형
+          const angle = Math.floor(rnd() * 360);
+          const scale = 0.5 + rnd() * 0.7;
+          const tx = -rnd() * 80;
+          const ty = -rnd() * 80;
+          pat.setAttribute("patternTransform", `translate(${tx} ${ty}) rotate(${angle} ${W/2} ${H/2}) scale(${scale})`);
+
+          pat.appendChild(img);
+          defs.appendChild(pat);
+
+          // 5) 도넛을 하나의 path 로 만들기 (외곽 + 구멍) → fill-rule="evenodd"
+          const donutPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+          // 두 개의 path를 하나의 d 안에 이어서 쓰면, evenodd로 가운데가 뚫린다
+          donutPath.setAttribute("d", `${dDonutOuter} ${dDonutInner}`);
+          donutPath.setAttribute("fill", `url(#${patId})`);
+          donutPath.setAttribute("fill-rule", "evenodd");
+          donutPath.setAttribute("stroke", invert ? "#fff" : "#000");
+          donutPath.setAttribute("stroke-width", donutThickness * 0.6); // 요청대로 살짝 얇게
+          donutPath.setAttribute("stroke-linecap", "round");
+          donutPath.setAttribute("stroke-linejoin", "round");
+          svg.appendChild(donutPath);
+        }
+      }
+
+      countInput.addEventListener("input", drawVoronoi);
+      roundInput.addEventListener("input", drawVoronoi);
+      donutInput.addEventListener("input", drawVoronoi);
+      invertInput.addEventListener("change", drawVoronoi);
+      randomBtn.addEventListener("click", () => { seed = Math.random(); drawVoronoi(); });
+      downloadBtn.addEventListener("click", () => {
+        const svgData = new XMLSerializer().serializeToString(svg);
+        const blob = new Blob([svgData], {type:"image/svg+xml;charset=utf-8"});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "leopard_voronoi_donut_texture.svg";
+        a.click();
+      });
+
+      drawVoronoi();
+    </script>
+  </body>
+</html>
